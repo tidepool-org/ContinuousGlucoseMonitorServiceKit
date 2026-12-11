@@ -217,6 +217,31 @@ struct MockCGMSensorSpecificOpsTests {
         #expect(sensor.sensorStatus.contains(.deviceSpecificAlert))   // unrelated bits untouched
     }
 
+    /// The tester's override replaces the schedule's answer until a calibration lands or a session starts.
+    @Test func calibrationStatusOverrideReplacesTheScheduleUntilCleared() throws {
+        sensor.startSession()
+        #expect(sensor.calibrationStatus == .calibrationRecommended)   // Once schedule, nothing stored
+
+        sensor.calibrationStatusOverride = .calibrationRequired
+        #expect(sensor.calibrationStatus == .calibrationRequired)
+        #expect(sensor.status.sensorStatus.contains(.calibrationRequired))
+
+        sensor.calibrationStatusOverride = []
+        #expect(sensor.calibrationStatus == [])   // calibrated, whatever the clock says
+        #expect(sensor.backfill(duration: 600) == 2)
+        #expect(sensor.recordStore.records.allSatisfy { $0.sensorStatus.isDisjoint(with: [.calibrationRecommended, .calibrationRequired]) })
+
+        sensor.calibrationStatusOverride = .calibrationRequired
+        _ = try send(CGMSpecificOpsRequest.setGlucoseCalibrationValue(CGMCalibrationRecord(glucoseConcentration: 100, calibrationTime: 10), e2eCRC: false))
+        #expect(sensor.calibrationStatusOverride == nil)
+        #expect(sensor.calibrationStatus == [])
+
+        sensor.calibrationStatusOverride = .calibrationRequired
+        sensor.startSession()
+        #expect(sensor.calibrationStatusOverride == nil)
+        #expect(sensor.calibrationStatus == .calibrationRecommended)
+    }
+
     @Test func calibrationSchedulesSetNextCalibrationTimeAndInitialStatus() throws {
         func calibrate() throws {
             _ = try send(CGMSpecificOpsRequest.setGlucoseCalibrationValue(CGMCalibrationRecord(glucoseConcentration: 100, calibrationTime: 30), e2eCRC: false))

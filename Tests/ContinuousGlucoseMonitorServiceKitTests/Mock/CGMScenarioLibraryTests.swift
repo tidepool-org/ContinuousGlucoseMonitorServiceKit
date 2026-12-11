@@ -27,6 +27,8 @@ struct CGMScenarioLibraryTests {
         #expect(normal.trend(at: 1) == 0.6)   // +3 mg/dL over the recorded 5 min
         #expect(normal.value(at: 180) == 134)
         #expect(normal.value(at: 181) == 141)   // wrapped to the first value
+        #expect(normal.value(at: -1) == 134)    // and backwards for a backfill: the value before the first is the last
+        #expect(normal.trend(at: 0) == 0)
         let tight = try #require(scenarios.last)
         #expect(tight.value(at: 0) == 103)
         #expect(tight.values.min() == 84)
@@ -75,5 +77,7 @@ struct CGMScenarioLibraryTests {
         #expect(scenario.name == "Ramp")
         #expect(scenario.values == [90, 95])
         #expect(!scenario.repeats)
+        #expect(scenario.value(at: 2) == 95)    // holds the last value forwards
+        #expect(scenario.value(at: -1) == 90)   // and the first one backwards (a backfill)
     }
 }
