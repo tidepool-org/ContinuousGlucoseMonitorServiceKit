@@ -238,9 +238,10 @@ struct MockCGMSensorRecordTests {
         #expect(sensor.recordStore.records.map(\.timeOffset) == [2, 3, 4])
     }
 
-    /// Backfill pretends time passed: the session anchor moves back, records fill the gap from the glucose
-    /// source, nothing is notified, and live measurements continue after them.
-    @Test func backfillFillsTheGapWithoutNotifying() throws {
+    /// Backfill fills history backwards from the oldest record: the session anchor moves back far enough for
+    /// the new records, stored records keep their instants at shifted offsets, nothing is notified, and the
+    /// live timeline and scenario carry on unchanged.
+    @Test func backfillPrependsHistoryWithoutNotifying() throws {
         server.subscribed.insert(CGMCharacteristicUUID.measurement.cbUUID)
         sensor.trace = .scenario(CGMGlucoseScenario(name: "ramp", values: [100, 110, 120, 130, 140, 150]))
         sensor.measurementInterval = 300
@@ -251,20 +252,64 @@ struct MockCGMSensorRecordTests {
 
         #expect(sensor.backfill(duration: 20 * 60) == 4)   // 20 min at 5 min
         #expect(queue.items.isEmpty)                        // nobody was told
-        #expect(sensor.timeOffset == 20)
-        #expect(sensor.recordStore.records.map(\.timeOffset) == [0, 5, 10, 15, 20])
-        #expect(sensor.recordStore.records.map(\.glucoseConcentration) == [100, 110, 120, 130, 140])
-        #expect(sensor.lastMeasurement?.timeOffset == 20)
+        // Four records end one interval before the live one, which now sits a first-reading interval after the start.
+        #expect(sensor.timeOffset == 25)
+        #expect(sensor.recordStore.records.map(\.timeOffset) == [5, 10, 15, 20, 25])
+        // A repeating scenario wraps backwards: the values before its first are its last ones.
+        #expect(sensor.recordStore.records.map(\.glucoseConcentration) == [120, 130, 140, 150, 100])
+        #expect(sensor.lastMeasurement?.timeOffset == 25)
         #expect(sensor.measurementCount == 5)
         // Session Start Time moved back with the anchor so offsets still map to the same instants.
-        #expect(sensor.sessionStartTime?.date == startBefore.addingTimeInterval(-20 * 60))
+        #expect(sensor.sessionStartTime?.date == startBefore.addingTimeInterval(-25 * 60))
 
         // The next live measurement continues the timeline and the scenario.
         box.now = startedAt.addingTimeInterval(5 * 60)      // real clock: 5 min after the session began
         let live = try #require(sensor.takeMeasurement())
-        #expect(live.timeOffset == 25)
-        #expect(live.glucoseConcentration == 150)
+        #expect(live.timeOffset == 30)
+        #expect(live.glucoseConcentration == 110)
         #expect(!queue.items.isEmpty)
+    }
+
+    /// A second backfill goes before the first, a sine trace runs continuously through both into the live
+    /// readings, and a stored calibration keeps its instant.
+    @Test func repeatedBackfillsStackBackwardsAndKeepTheTraceContinuous() throws {
+        sensor.trace = .sineCurve(base: 120, amplitude: 40, period: 3600)   // 120 + 40·sin(6°/min)
+        sensor.measurementInterval = 300
+        sensor.startSession()
+        box.now = startedAt.addingTimeInterval(5 * 60)
+        #expect(try #require(sensor.takeMeasurement()).glucoseConcentration == 140)   // sin 30°
+        sensor.calibrationStore.store(CGMCalibrationRecord(glucoseConcentration: 100, calibrationTime: 5), nextCalibrationTime: 605)
+
+        #expect(sensor.backfill(duration: 10 * 60) == 2)
+        #expect(sensor.recordStore.records.map(\.timeOffset) == [5, 10, 15])
+        #expect(sensor.recordStore.records.map(\.glucoseConcentration) == [100, 120, 140])   // sin −30°, sin 0°, live
+        #expect(sensor.calibrationStore.last?.calibrationTime == 15)
+        #expect(sensor.calibrationStore.last?.nextCalibrationTime == 615)
+
+        #expect(sensor.backfill(duration: 10 * 60) == 2)
+        #expect(sensor.recordStore.records.map(\.timeOffset) == [5, 10, 15, 20, 25])
+        #expect(sensor.recordStore.records.map(\.glucoseConcentration) == [80, 85, 100, 120, 140])   // sin −90°, sin −60°
+        #expect(sensor.calibrationStore.last?.calibrationTime == 25)
+        #expect(sensor.lastMeasurement?.timeOffset == 25)
+        #expect(sensor.timeOffset == 25)
+        #expect(sensor.measurementCount == 5)
+
+        // 10 min into the session the sine is where it would have been without any backfill.
+        box.now = startedAt.addingTimeInterval(10 * 60)
+        let live = try #require(sensor.takeMeasurement())
+        #expect(live.timeOffset == 30)
+        #expect(live.glucoseConcentration == 155)   // sin 60°
+    }
+
+    /// With nothing stored yet the fill runs back from now, so the newest backfilled record is one interval old.
+    @Test func backfillWithNoRecordsFillsBackFromNow() {
+        sensor.measurementInterval = 300
+        sensor.startSession()
+        box.now = startedAt.addingTimeInterval(7 * 60)   // 7 min in, no reading yet
+        #expect(sensor.backfill(duration: 15 * 60) == 3)
+        #expect(sensor.recordStore.records.map(\.timeOffset) == [5, 10, 15])
+        #expect(sensor.timeOffset == 20)
+        #expect(sensor.lastMeasurement?.timeOffset == 15)
     }
 
     @Test func backfillNeedsARunningSessionAndAPositiveDuration() {

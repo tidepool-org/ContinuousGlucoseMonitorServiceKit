@@ -240,6 +240,20 @@ public struct CGMCalibrationStore: Equatable, Sendable {
         nextRecordNumber = 1
     }
 
+    /// Moves every stored calibration `minutes` later in session time, for a backfill that pushes the session
+    /// start back; each still names its instant. "No further calibration" is a sentinel and stays as it is.
+    public mutating func shiftTimes(by minutes: Int) {
+        guard minutes > 0 else { return }
+        records = records.map { record in
+            var shifted = record
+            shifted.calibrationTime = UInt16(clamping: Int(record.calibrationTime) + minutes)
+            if record.nextCalibrationTime != CGMCalibrationSchedule.noFurtherCalibration {
+                shifted.nextCalibrationTime = UInt16(clamping: Int(record.nextCalibrationTime) + minutes)
+            }
+            return shifted
+        }
+    }
+
     private mutating func trim() {
         if records.count > capacity {
             records.removeFirst(records.count - capacity)
