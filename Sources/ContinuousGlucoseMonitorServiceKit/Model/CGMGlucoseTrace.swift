@@ -37,17 +37,21 @@ public struct CGMGlucoseScenario: Equatable, Codable, Sendable {
         sampleInterval = try container.decodeIfPresent(TimeInterval.self, forKey: .sampleInterval) ?? Self.defaultSampleInterval
     }
 
-    /// Value for the `index`-th measurement of a session (0-based), honouring `repeats`.
+    /// Value for the `index`-th measurement of a session (0-based), honouring `repeats`. Negative indices are
+    /// the readings before the session began (a backfill): a repeating scenario wraps backwards, a
+    /// non-repeating one holds its first value.
     public func value(at index: Int) -> Double {
-        guard !values.isEmpty, index >= 0 else { return .nan }
-        if index < values.count { return values[index] }
-        return repeats ? values[index % values.count] : values[values.count - 1]
+        guard !values.isEmpty else { return .nan }
+        if values.indices.contains(index) { return values[index] }
+        guard repeats else { return index < 0 ? values[0] : values[values.count - 1] }
+        let remainder = index % values.count
+        return values[remainder < 0 ? remainder + values.count : remainder]
     }
 
     /// (mg/dL)/min from the previous value to the `index`-th one over `sampleInterval`; the first value of a
     /// session has no slope.
     public func trend(at index: Int) -> Double {
-        guard index > 0, sampleInterval > 0 else { return 0 }
+        guard index != 0, sampleInterval > 0 else { return 0 }
         return (value(at: index) - value(at: index - 1)) / (sampleInterval / 60)
     }
 }

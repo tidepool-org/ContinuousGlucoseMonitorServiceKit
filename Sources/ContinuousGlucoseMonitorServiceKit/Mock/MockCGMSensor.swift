@@ -124,6 +124,13 @@ public final class MockCGMSensor: @unchecked Sendable {
     /// Position in a scripted scenario; advances once per measurement.
     private var scenarioIndex = 0
 
+    /// Seconds the session start has been moved back by backfills this session. The glucose source stays
+    /// anchored to the original start, so backfilled records sit on the curve before the live ones and the
+    /// live readings that follow carry on from where they were.
+    private var backfilledDuration: TimeInterval = 0
+    /// Readings prepended so far, so a scripted scenario hands the next backfill the values before those.
+    private var backfilledCount = 0
+
     /// Noise, outliers and failed samples on top of the trace (CGM-DESIGN §Glucose trace). A new seed
     /// restarts the stream at once; Start Session restarts it anyway so a session replays identically.
     public var traceEffects: CGMTraceEffects = .none {
@@ -229,6 +236,15 @@ public final class MockCGMSensor: @unchecked Sendable {
     /// Required (Nate, 2026-10-14: 3 h). Periodic schedules use their own interval instead.
     public var calibrationRequiredAfterMinutes: UInt16 = 180
 
+    /// Tester's stand-in for the clock: Recommended, Required or empty (calibrated) shown to the collector
+    /// instead of the schedule-derived bits. Cleared by a successful calibration or a new session.
+    public var calibrationStatusOverride: CGMSensorStatusAnnunciation? {
+        didSet {
+            guard oldValue != calibrationStatusOverride else { return }
+            notifyDelegate()
+        }
+    }
+
     /// Calibration Recommended or Required right now, derived from the schedule and the last stored
     /// calibration's Next Calibration Time against the current Time Offset. Clock-driven, so Status and each
     /// record pick it up without a timer.
@@ -242,6 +258,7 @@ public final class MockCGMSensor: @unchecked Sendable {
     /// Nothing when the Feature says calibration is unsupported.
     public func calibrationStatus(at offset: UInt16) -> CGMSensorStatusAnnunciation {
         guard feature.flags.contains(.calibration) else { return [] }
+        if let override = calibrationStatusOverride { return override }
         guard let next = calibrationStore.last?.nextCalibrationTime else {
             // A recommendation ignored past the schedule's first due time becomes a requirement.
             if let due = calibrationSchedule.firstCalibrationRequiredAfter(graceMinutes: calibrationRequiredAfterMinutes), offset >= due {
@@ -489,10 +506,13 @@ public final class MockCGMSensor: @unchecked Sendable {
             lastMeasurement = nil
             measurementCount = 0
             scenarioIndex = 0
+            backfilledDuration = 0
+            backfilledCount = 0
             effectsGenerator = CGMSeededGenerator(seed: traceEffects.seed)   // same session, same noise
             recordStore.removeAll()   // CGMS §3.4.5: a new session clears the measurement database
             racpReportQueued = false
             calibrationStore.removeAll()   // §3.7.2.8: all data from the previous session is deleted
+            calibrationStatusOverride = nil
             alertStatus = []
             rangeStatus = []
             sessionState = .running
@@ -634,7 +654,8 @@ public final class MockCGMSensor: @unchecked Sendable {
     /// `failSensor` and the temporary-issue transitions call this directly to report at once.
     @discardableResult
     private func captureReading() -> CGMMeasurementRecord {
-        let record = makeRecord(elapsed: now().timeIntervalSince(sessionStartedAt), timeOffset: timeOffset)
+        // Session time less what backfills prepended, so the trace is continuous across a backfill.
+        let record = makeRecord(elapsed: now().timeIntervalSince(sessionStartedAt) - backfilledDuration, timeOffset: timeOffset)
         lastMeasurement = record
         measurementCount += 1
         ConsoleOut.shared.logMessage(message: "\(#function) #\(measurementCount): \(record)")
@@ -671,10 +692,13 @@ public final class MockCGMSensor: @unchecked Sendable {
         rangeStatus = lastMeasurement.map { clampedToSensorRange($0.glucoseConcentration).status } ?? []
     }
 
-    /// Fills the database as if the sensor had been running unattended for `duration` (a backfill test aid):
-    /// the session start moves back by that much, so Time Offset jumps, and one record per measurement
-    /// interval is generated from the glucose source for the gap. Nothing is notified, exactly as when the
-    /// collector is out of range; it learns about the records through RACP. Returns how many were added.
+    /// Prepends `duration` of history (a backfill test aid): one record per measurement interval from the
+    /// glucose source, filling backwards from the oldest stored record, or from now when nothing is stored,
+    /// so no moment ends up with two readings. The session start moves back as far as the new records need
+    /// and every stored record and calibration shifts with it, so Time Offset jumps but each instant keeps
+    /// its wall-clock time and the glucose source carries on from where the live readings left it. Nothing
+    /// is notified, exactly as when the collector is out of range; it learns about the records through RACP.
+    /// Returns how many were added.
     @discardableResult
     public func backfill(duration: TimeInterval) -> Int {
         // A failed sensor produces no readings, unattended or not. An impaired one still records
@@ -683,25 +707,53 @@ public final class MockCGMSensor: @unchecked Sendable {
         let count = Int(duration / measurementInterval)
         guard count > 0 else { return 0 }
 
-        let previousElapsed = now().timeIntervalSince(sessionStartedAt)
-        sessionStartedAt = sessionStartedAt.addingTimeInterval(-duration)
+        // Session seconds of the oldest stored record, or of now. The new records end one interval before it;
+        // whatever does not fit after the session start (plus the interval a first reading waits) pushes the
+        // start back, by whole minutes so every stored Time Offset shifts exactly.
+        let anchor = recordStore.first.map { TimeInterval($0.timeOffset) * 60 } ?? now().timeIntervalSince(sessionStartedAt)
+        let needed = Double(count + 1) * measurementInterval - anchor
+        let shift = max(0, (needed / 60).rounded(.up) * 60)
+        let shiftMinutes = Int(shift / 60)
+
+        sessionStartedAt = sessionStartedAt.addingTimeInterval(-shift)
         if let start = sessionStartTime {
             // Keep Session Start Time + Time Offset pointing at the same wall-clock instants.
-            sessionStartTime = CGMSessionStartTime(date: start.date.addingTimeInterval(-duration), timeZoneOffset: start.timeZoneOffset, dstOffset: start.dstOffset)
+            sessionStartTime = CGMSessionStartTime(date: start.date.addingTimeInterval(-shift), timeZoneOffset: start.timeZoneOffset, dstOffset: start.dstOffset)
         }
+        calibrationStore.shiftTimes(by: shiftMinutes)
+        if let last = lastMeasurement { lastMeasurement = Self.shifted(last, by: shiftMinutes) }
+        backfilledDuration += shift
+        let existing = recordStore.records.map { Self.shifted($0, by: shiftMinutes) }
 
-        // Build in a local copy so observers hear about the batch once, not per record.
-        var store = recordStore
-        for step in 1...count {
-            let elapsed = previousElapsed + Double(step) * measurementInterval
-            let record = makeRecord(elapsed: elapsed, timeOffset: UInt16(clamping: Int(elapsed / 60)))
-            store.append(record)
-            lastMeasurement = record
+        // Oldest first, so the store stays chronological and a scripted scenario steps forwards through the
+        // values before the ones already played.
+        let liveScenarioIndex = scenarioIndex
+        scenarioIndex = -(backfilledCount + count)
+        let origin = anchor + shift
+        var prepended: [CGMMeasurementRecord] = []
+        for step in stride(from: count, through: 1, by: -1) {
+            let elapsed = origin - Double(step) * measurementInterval
+            prepended.append(makeRecord(elapsed: elapsed - backfilledDuration, timeOffset: UInt16(clamping: Int(elapsed / 60))))
         }
+        scenarioIndex = liveScenarioIndex
+        backfilledCount += count
         measurementCount += count
-        recordStore = store
-        ConsoleOut.shared.logMessage(message: "\(#function): \(count) records over \(Int(duration / 60)) min; time offset now \(timeOffset)")
+        if lastMeasurement == nil { lastMeasurement = prepended.last }
+
+        // One store assignment, so observers hear about the batch once, not per record.
+        recordStore = CGMRecordStore(capacity: recordStore.capacity, records: prepended + existing)
+        // makeRecord judged the alert and range bits per record; Status reports the latest reading's.
+        refreshAlertStatus()
+        refreshRangeStatus()
+        ConsoleOut.shared.logMessage(message: "\(#function): \(count) records before time offset \(Int(origin / 60)); session start moved back \(shiftMinutes) min, time offset now \(timeOffset)")
         return count
+    }
+
+    /// The same record once the session start has moved back `minutes`, so it still names its instant.
+    private static func shifted(_ record: CGMMeasurementRecord, by minutes: Int) -> CGMMeasurementRecord {
+        var shifted = record
+        shifted.timeOffset = UInt16(clamping: Int(record.timeOffset) + minutes)
+        return shifted
     }
 
     // MARK: - Persistence
@@ -1085,8 +1137,9 @@ public final class MockCGMSensor: @unchecked Sendable {
                     break
                 }
                 let stored = calibrationStore.store(submitted, nextCalibrationTime: calibrationSchedule.nextCalibrationTime(after: submitted.calibrationTime))
-                // The request for calibration (tester toggles) is satisfied by this calibration.
+                // The request for calibration (tester toggles or override) is satisfied by this calibration.
                 manualSensorStatus.subtract([.calibrationRequired, .calibrationRecommended])
+                calibrationStatusOverride = nil
                 ConsoleOut.shared.logMessage(message: "\(#function): stored calibration \(stored)")
                 responseCode = .success
             case .getGlucoseCalibrationValue:
