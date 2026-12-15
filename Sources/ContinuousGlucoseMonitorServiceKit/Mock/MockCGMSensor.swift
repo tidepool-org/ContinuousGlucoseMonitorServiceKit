@@ -773,9 +773,9 @@ public final class MockCGMSensor: @unchecked Sendable {
     }
 
     /// Puts a persisted database back after a power cycle. The records and their session come back as they
-    /// were, except that a session that was running is now stopped: a restarted sensor does not resume
-    /// measuring, and Time Offset freezes where the snapshot was taken, so RACP serves the same offsets
-    /// against the same Session Start Time. The next Start Session clears it all (CGMS §3.4.5).
+    /// were: a session that was running keeps running, with Time Offset still counting from the same Session
+    /// Start Time, so a relaunch (or a crash) does not end the session a collector is following; a stopped
+    /// one stays frozen at its stop. The next Start Session clears it all (CGMS §3.4.5).
     public func restoreHistory(_ history: CGMSensorHistory) {
         batchingDelegateUpdates {
             recordStore = CGMRecordStore(capacity: history.capacity, records: history.records)
@@ -785,12 +785,15 @@ public final class MockCGMSensor: @unchecked Sendable {
             measurementCount = history.measurementCount
             // The newest record may be the stop marker; the last reading is the last one with a value.
             lastMeasurement = recordStore.records.last { $0.glucoseConcentration.isFinite }
+            sessionState = history.sessionState
             switch history.sessionState {
             case .notStarted:
-                sessionState = .notStarted
                 sessionStoppedAt = nil
-            case .running, .stopped:
-                sessionState = .stopped
+            case .running:
+                sessionStoppedAt = nil
+                // The cadence counts from now; a warm-up still in progress holds the first reading to its end.
+                scheduleMeasurementTimer(firstFireAt: warmupEndDate)
+            case .stopped:
                 sessionStoppedAt = history.sessionStoppedAt ?? history.capturedAt
             }
             refreshAlertStatus()
