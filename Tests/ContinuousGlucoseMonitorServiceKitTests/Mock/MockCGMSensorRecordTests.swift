@@ -345,23 +345,40 @@ struct MockCGMSensorHistoryTests {
         let decoded = try JSONDecoder().decode(CGMSensorHistory.self, from: JSONEncoder().encode(history))
         #expect(decoded == history)
 
-        // A power cycle later, the records and their session come back, with the session stopped where the
-        // snapshot was taken rather than still counting.
+        // A power cycle later, the records and their session come back with the session still running and
+        // Time Offset counting on from the same start.
         box.now = box.now.addingTimeInterval(600)
         let restored = MockCGMSensor(gattServer: server, messageQueue: queue, now: { box.now })
         restored.restoreHistory(decoded)
         #expect(restored.recordStore.records == history.records)
         #expect(restored.recordStore.capacity == history.capacity)
-        #expect(restored.sessionState == .stopped)
+        #expect(restored.sessionState == .running)
         #expect(restored.sessionStartTime == history.sessionStartTime)
-        #expect(restored.timeOffset == 3)
+        #expect(restored.timeOffset == 13)
         #expect(restored.measurementCount == 3)
         #expect(restored.lastMeasurement == history.records.last)
         #expect(restored.lifecycleEvents.last?.kind == .historyRestored)
-        // The restored snapshot differs only in the session having been stopped at the capture instant.
-        #expect(restored.history.sessionState == .stopped)
-        #expect(restored.history.sessionStoppedAt == history.capturedAt)
-        #expect(restored.history.records == history.records)
+        #expect(restored.nextMeasurementDate != nil)   // the cadence resumes
+        // The restored snapshot is the stored one; only capturedAt has moved on.
+        #expect(restored.history == history)
+    }
+
+    @Test func restoringAStoppedHistoryKeepsTheSessionStopped() {
+        let box = ClockBox(Date(timeIntervalSince1970: 1_700_000_000))
+        let server = MockGATTService()
+        let queue = MockMessageQueue(gattServer: server)
+        let sensor = MockCGMSensor(gattServer: server, messageQueue: queue, now: { box.now })
+        sensor.startSession()
+        box.now = box.now.addingTimeInterval(4 * 60)
+        #expect(sensor.stopSession())
+        let history = sensor.history
+
+        box.now = box.now.addingTimeInterval(600)
+        let restored = MockCGMSensor(gattServer: server, messageQueue: queue, now: { box.now })
+        restored.restoreHistory(history)
+        #expect(restored.sessionState == .stopped)
+        #expect(restored.timeOffset == 4)   // frozen at the stop, not counting on
+        #expect(restored.history == history)
     }
 
     @Test func restoringAnUnstartedHistoryLeavesTheSessionUnstarted() {
